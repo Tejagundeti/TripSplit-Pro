@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TripSplit Pro - Standalone</title>
+    <!-- Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React and ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX transpiling in browser -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- ExcelJS for .xlsx exports -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.3.0/exceljs.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body { background-color: #f8fafc; }
+        .animate-in { animation: fadeIn 0.3s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useMemo, useEffect } = React;
+        
+        // Mocking Lucide icons for the standalone version
+        const Icon = ({ name, size = 18, className = "" }) => {
+            useEffect(() => {
+                if (window.lucide) window.lucide.createIcons();
+            }, [name]);
+            return <i data-lucide={name} style={{ width: size, height: size }} className={className}></i>;
+        };
+
+        const App = () => {
+            const [persons, setPersons] = useState([]);
+            const [newPersonName, setNewPersonName] = useState("");
+            const [expenses, setExpenses] = useState([]);
+            const [refunds, setRefunds] = useState([]);
+            const [activeTab, setActiveTab] = useState("setup"); 
+            const [selectedPersonForBill, setSelectedPersonForBill] = useState("");
+            const [selectedCounterParty, setSelectedCounterParty] = useState("");
+
+            // Form States
+            const [expenseForm, setExpenseForm] = useState({
+                description: "",
+                splitMode: "equal",
+                payers: {},
+                beneficiaries: [],
+                individualShares: {}
+            });
+
+            const [refundForm, setRefundForm] = useState({
+                description: "",
+                amount: "",
+                receiver: "",
+                sources: []
+            });
+
+            const addPerson = () => {
+                if (newPersonName.trim() && !persons.includes(newPersonName.trim())) {
+                    setPersons([...persons, newPersonName.trim()]);
+                    setNewPersonName("");
+                }
+            };
+
+            const removePerson = (name) => {
+                setPersons(persons.filter(p => p !== name));
+            };
+
+            const handlePayerAmountChange = (name, val) => {
+                setExpenseForm(prev => ({ ...prev, payers: { ...prev.payers, [name]: val } }));
+            };
+
+            const handleIndividualShareChange = (name, val) => {
+                setExpenseForm(prev => ({ ...prev, individualShares: { ...prev.individualShares, [name]: val } }));
+            };
+
+            const getNum = (val) => parseFloat(val) || 0;
+
+            const tallyData = useMemo(() => {
+                const totalPaid = Object.values(expenseForm.payers).reduce((a, b) => a + getNum(b), 0);
+                let totalSplit = expenseForm.splitMode === 'equal' ? totalPaid : Object.values(expenseForm.individualShares).reduce((a, b) => a + getNum(b), 0);
+                const difference = totalPaid - totalSplit;
+                return { totalPaid, totalSplit, difference, isTallied: Math.abs(difference) < 0.01 };
+            }, [expenseForm]);
+
+            const addExpense = () => {
+                const { totalPaid, isTallied } = tallyData;
+                if (!expenseForm.description || totalPaid <= 0 || !isTallied) return;
+                let sharesMap = {};
+                let finalBeneficiaries = [];
+
+                if (expenseForm.splitMode === 'equal') {
+                    const share = totalPaid / expenseForm.beneficiaries.length;
+                    expenseForm.beneficiaries.forEach(name => { sharesMap[name] = share; });
+                    finalBeneficiaries = [...expenseForm.beneficiaries];
+                } else {
+                    persons.forEach(p => {
+                        const amt = getNum(expenseForm.individualShares[p]);
+                        if (amt > 0) { sharesMap[p] = amt; finalBeneficiaries.push(p); }
+                    });
+                }
+
+                setExpenses([{ ...expenseForm, id: `exp-${Date.now()}`, date: new Date().toLocaleString(), totalAmount: totalPaid, sharesMap, beneficiaries: finalBeneficiaries }, ...expenses]);
+                setExpenseForm({ description: "", splitMode: "equal", payers: {}, beneficiaries: [], individualShares: {} });
+            };
+
+            const addRefund = () => {
+                if (!refundForm.description || !refundForm.amount || !refundForm.receiver || refundForm.sources.length === 0) return;
+                setRefunds([{ ...refundForm, id: `ref-${Date.now()}`, date: new Date().toLocaleString(), amount: parseFloat(refundForm.amount) }, ...refunds]);
+                setRefundForm({ description: "", amount: "", receiver: "", sources: [] });
+            };
+
+            const deleteTransaction = (id) => {
+                if (id.startsWith('exp')) setExpenses(expenses.filter(e => e.id !== id));
+                else setRefunds(refunds.filter(r => r.id !== id));
+            };
+
+            const calculateSettlements = (primaryName, counterPartyName = null) => {
+                const toBePaidTo = [];
+                const toBeReceivedFrom = [];
+
+                expenses.forEach(exp => {
+                    const myPaidAmount = getNum(exp.payers[primaryName]);
+                    const myShare = exp.sharesMap[primaryName] || 0;
+                    const myNet = myPaidAmount - myShare;
+
+                    const creditors = Object.entries(exp.payers).map(([pName, pAmt]) => {
+                        const pShare = exp.sharesMap[pName] || 0;
+                        return { name: pName, surplus: getNum(pAmt) - pShare };
+                    }).filter(c => c.surplus > 0.01);
+
+                    const totalSurplus = creditors.reduce((sum, c) => sum + c.surplus, 0);
+
+                    if (myNet < -0.01 && totalSurplus > 0) {
+                        const myDebt = Math.abs(myNet);
+                        creditors.forEach(creditor => {
+                            if (creditor.name !== primaryName) {
+                                const portionOfMyDebt = (creditor.surplus / totalSurplus) * myDebt;
+                                toBePaidTo.push({ particulars: exp.description, party: creditor.name, amount: portionOfMyDebt });
+                            }
+                        });
+                    } else if (myNet > 0.01) {
+                        Object.entries(exp.sharesMap).forEach(([ben, benShare]) => {
+                            const benPaid = getNum(exp.payers[ben]);
+                            const benNet = benPaid - benShare;
+                            if (benNet < -0.01 && ben !== primaryName) {
+                                const benDebt = Math.abs(benNet);
+                                const portionToMe = (myNet / totalSurplus) * benDebt;
+                                toBeReceivedFrom.push({ particulars: exp.description, party: ben, amount: portionToMe });
+                            }
+                        });
+                    }
+                });
+
+                refunds.forEach(ref => {
+                    const share = ref.amount / ref.sources.length;
+                    if (ref.receiver === primaryName) {
+                        ref.sources.forEach(src => {
+                            if (src !== primaryName) toBePaidTo.push({ particulars: `Refund: ${ref.description}`, party: src, amount: share });
+                        });
+                    }
+                    if (ref.sources.includes(primaryName) && ref.receiver !== primaryName) {
+                        toBeReceivedFrom.push({ particulars: `Refund: ${ref.description}`, party: ref.receiver, amount: share });
+                    }
+                });
+
+                if (counterPartyName) {
+                    const fP = toBePaidTo.filter(i => i.party === counterPartyName);
+                    const fR = toBeReceivedFrom.filter(i => i.party === counterPartyName);
+                    return { paid: fP, received: fR, totalPaid: fP.reduce((s,i)=>s+i.amount,0), totalReceived: fR.reduce((s,i)=>s+i.amount,0) };
+                }
+                return { paid: toBePaidTo, received: toBeReceivedFrom, totalPaid: toBePaidTo.reduce((s,i)=>s+i.amount,0), totalReceived: toBeReceivedFrom.reduce((s,i)=>s+i.amount,0) };
+            };
+
+            const billData = useMemo(() => {
+                if (!selectedPersonForBill) return null;
+                const global = calculateSettlements(selectedPersonForBill);
+                const direct = selectedCounterParty ? calculateSettlements(selectedPersonForBill, selectedCounterParty) : null;
+                return { ...global, net: global.totalReceived - global.totalPaid, directPayable: direct?.paid || [], directReceivable: direct?.received || [], directTotalPaid: direct?.totalPaid || 0, directTotalReceived: direct?.totalReceived || 0, directNet: (direct?.totalReceived || 0) - (direct?.totalPaid || 0) };
+            }, [selectedPersonForBill, selectedCounterParty, expenses, refunds]);
+
+            const exportMasterExcel = async () => {
+                const workbook = new ExcelJS.Workbook();
+                const sheet = workbook.addWorksheet('Master');
+                const hRow = sheet.addRow(['Type', 'Date', 'Description', 'Amount', 'Payers', 'Beneficiaries']);
+                hRow.eachCell(c => { c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: '4F46E5' } }; c.font = { color: { argb: 'FFFFFF' }, bold: true }; });
+                expenses.forEach(e => sheet.addRow(['Expense', e.date, e.description, e.totalAmount, Object.entries(e.payers).filter(([_, a]) => getNum(a) > 0).map(([n, a]) => `${n} (${getNum(a)})`).join(", "), Object.entries(e.sharesMap).map(([n, a]) => `${n} (${a.toFixed(2)})`).join(", ")]));
+                const buffer = await workbook.xlsx.writeBuffer();
+                const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = "Master_Trip_Report.xlsx"; link.click();
+            };
+
+            const exportIndividualExcel = async () => {
+                const name = selectedPersonForBill;
+                const data = calculateSettlements(name);
+                const workbook = new ExcelJS.Workbook();
+                const sheet = workbook.addWorksheet(`${name} Bill`);
+                const title = sheet.addRow([`SETTLEMENT FOR ${name.toUpperCase()}`]);
+                sheet.mergeCells(1,1,1,3); title.getCell(1).fill={type:'pattern',pattern:'solid',fgColor:{argb:'1E293B'}}; title.getCell(1).font={color:{argb:'FFFFFF'}, bold: true};
+                sheet.addRow([]);
+                const payH = sheet.addRow(['TO BE PAID TO']); sheet.mergeCells(payH.number,1,payH.number,3); payH.eachCell(c=>{c.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FEE2E2'}};c.font={bold:true,color:{argb:'991B1B'}}});
+                data.paid.forEach(i => sheet.addRow([i.particulars, i.party, i.amount.toFixed(2)]));
+                sheet.addRow(['TOTAL PAYABLE', '', data.totalPaid.toFixed(2)]).font = {bold:true};
+                sheet.addRow([]);
+                const recvH = sheet.addRow(['TO BE RECEIVED FROM']); sheet.mergeCells(recvH.number,1,recvH.number,3); recvH.eachCell(c=>{c.fill={type:'pattern',pattern:'solid',fgColor:{argb:'DCFCE7'}};c.font={bold:true,color:{argb:'166534'}}});
+                data.received.forEach(i => sheet.addRow([i.particulars, i.party, i.amount.toFixed(2)]));
+                sheet.addRow(['TOTAL RECEIVABLE', '', data.totalReceived.toFixed(2)]).font = {bold:true};
+                const buffer = await workbook.xlsx.writeBuffer();
+                const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = `Bill_${name}.xlsx`; link.click();
+            };
+
+            return (
+                <div className="min-h-screen">
+                    <header className="bg-indigo-600 text-white p-6 shadow-lg mb-6">
+                        <div className="max-w-4xl mx-auto flex items-center justify-between">
+                            <div className="flex items-center gap-3">
+                                <Icon name="calculator" size={28} />
+                                <h1 className="text-2xl font-bold">TripSplit Pro</h1>
+                            </div>
+                            <button onClick={exportMasterExcel} className="bg-white/10 hover:bg-white/20 p-2 rounded-lg text-xs font-bold border border-white/20 flex items-center gap-2">
+                                <Icon name="download" size={16} /> Master .xlsx
+                            </button>
+                        </div>
+                    </header>
+
+                    <main className="max-w-4xl mx-auto px-4">
+                        <nav className="flex bg-white rounded-xl shadow-sm mb-6 p-1 border border-slate-200">
+                            {[
+                                { id: 'setup', label: 'People', icon: 'users' },
+                                { id: 'expenses', label: 'Expenses', icon: 'receipt' },
+                                { id: 'refunds', label: 'Refunds', icon: 'undo-2' },
+                                { id: 'settlement', label: 'Bills', icon: 'arrow-right-left' },
+                                { id: 'activity', label: 'History', icon: 'history' }
+                            ].map(tab => (
+                                <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`flex-1 flex flex-col items-center py-2 rounded-lg text-[10px] font-bold transition-all ${activeTab === tab.id ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}>
+                                    <Icon name={tab.icon} size={18} />
+                                    <span>{tab.label}</span>
+                                </button>
+                            ))}
+                        </nav>
+
+                        {activeTab === 'setup' && (
+                            <div className="space-y-6 animate-in">
+                                <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                                    <h2 className="text-lg font-bold mb-4 text-indigo-700">Travelers</h2>
+                                    <div className="flex gap-2">
+                                        <input type="text" value={newPersonName} onChange={e => setNewPersonName(e.target.value)} onKeyPress={e => e.key === 'Enter' && addPerson()} placeholder="Name" className="flex-1 px-4 py-2 border rounded-lg outline-none" />
+                                        <button onClick={addPerson} className="bg-indigo-600 text-white px-6 py-2 rounded-lg font-bold">Add</button>
+                                    </div>
+                                </div>
+                                <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                                    {persons.map(name => (
+                                        <div key={name} className="bg-white p-4 rounded-xl border flex justify-between items-center group">
+                                            <span className="font-bold">{name}</span>
+                                            <button onClick={() => removePerson(name)} className="text-red-400 hover:text-red-600"><Icon name="trash-2" size={16}/></button>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {activeTab === 'expenses' && (
+                            <div className="space-y-6 animate-in">
+                                <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                                    <div className="flex justify-between items-center mb-6">
+                                        <h2 className="text-lg font-bold text-indigo-700">Record Expense</h2>
+                                        <div className="flex p-1 bg-slate-100 rounded-lg">
+                                            <button onClick={() => setExpenseForm({...expenseForm, splitMode: 'equal'})} className={`px-3 py-1.5 rounded-md text-xs font-bold ${expenseForm.splitMode === 'equal' ? 'bg-white text-indigo-600' : 'text-slate-500'}`}>Equal</button>
+                                            <button onClick={() => setExpenseForm({...expenseForm, splitMode: 'variable'})} className={`px-3 py-1.5 rounded-md text-xs font-bold ${expenseForm.splitMode === 'variable' ? 'bg-white text-indigo-600' : 'text-slate-500'}`}>Variable</button>
+                                        </div>
+                                    </div>
+                                    <div className="space-y-4">
+                                        <input type="text" placeholder="What was it for?" className="w-full px-4 py-2 border rounded-lg" value={expenseForm.description} onChange={e => setExpenseForm({...expenseForm, description: e.target.value})} />
+                                        <div className="bg-slate-50 p-4 rounded-xl border">
+                                            <label className="text-[10px] font-black text-slate-400 uppercase">Who paid?</label>
+                                            <div className="grid grid-cols-2 gap-2 mt-2">
+                                                {persons.map(p => (
+                                                    <div key={p} className="bg-white p-2 border rounded-lg flex items-center justify-between">
+                                                        <span className="text-xs font-bold">{p}</span>
+                                                        <input type="number" step="any" className="w-16 text-right outline-none text-sm" value={expenseForm.payers[p] || ""} onChange={e => handlePayerAmountChange(p, e.target.value)} />
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                        <div className="bg-white p-4 border rounded-xl">
+                                            <div className="flex justify-between items-center mb-2">
+                                                <label className="text-[10px] font-black text-slate-400 uppercase">Split Details</label>
+                                                <div className={`text-[10px] font-bold ${tallyData.isTallied ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                                    Paid: ₹{tallyData.totalPaid.toFixed(2)} | Split: ₹{tallyData.totalSplit.toFixed(2)}
+                                                </div>
+                                            </div>
+                                            {expenseForm.splitMode === 'equal' ? (
+                                                <div className="flex flex-wrap gap-2">
+                                                    {persons.map(p => (
+                                                        <button key={p} onClick={() => setExpenseForm(f => ({...f, beneficiaries: f.beneficiaries.includes(p) ? f.beneficiaries.filter(b=>b!==p) : [...f.beneficiaries, p]}))} className={`px-3 py-1 rounded-full text-xs font-bold border ${expenseForm.beneficiaries.includes(p) ? 'bg-indigo-100 border-indigo-600' : 'bg-white text-slate-400'}`}>{p}</button>
+                                                    ))}
+                                                </div>
+                                            ) : (
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    {persons.map(p => (
+                                                        <div key={p} className="bg-slate-50 p-2 border rounded-lg flex justify-between items-center">
+                                                            <span className="text-xs font-bold">{p}</span>
+                                                            <input type="number" step="any" className="w-16 text-right outline-none text-sm bg-transparent" value={expenseForm.individualShares[p] || ""} onChange={e => handleIndividualShareChange(p, e.target.value)} />
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                        <button onClick={addExpense} disabled={!tallyData.isTallied || !expenseForm.description} className={`w-full py-4 rounded-xl font-bold transition-all ${(!tallyData.isTallied || !expenseForm.description) ? 'bg-slate-200 text-slate-400' : 'bg-indigo-600 text-white shadow-lg'}`}>Add Expense</button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {activeTab === 'settlement' && (
+                            <div className="space-y-6 animate-in">
+                                <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                                    <div className="flex justify-between items-center mb-4">
+                                        <h2 className="text-lg font-bold">Bill Generator</h2>
+                                        {selectedPersonForBill && <button onClick={exportIndividualExcel} className="text-xs font-bold text-indigo-600 flex items-center gap-1"><Icon name="download" size={14} /> Bill .xlsx</button>}
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <select className="px-4 py-3 border rounded-xl bg-indigo-50 font-bold" value={selectedPersonForBill} onChange={e => { setSelectedPersonForBill(e.target.value); setSelectedCounterParty(""); }}>
+                                            <option value="">-- Select Traveler --</option>
+                                            {persons.map(p => <option key={p} value={p}>{p}</option>)}
+                                        </select>
+                                        <select className="px-4 py-3 border rounded-xl bg-slate-50 font-bold" value={selectedCounterParty} onChange={e => setSelectedCounterParty(e.target.value)} disabled={!selectedPersonForBill}>
+                                            <option value="">-- Overall --</option>
+                                            {persons.filter(p => p !== selectedPersonForBill).map(p => <option key={p} value={p}>{p}</option>)}
+                                        </select>
+                                    </div>
+                                </div>
+                                {billData && (
+                                    <div className="bg-white rounded-2xl shadow-xl overflow-hidden border">
+                                        <div className="bg-slate-900 text-white p-6 flex justify-between items-center">
+                                            <h3 className="text-xl font-bold">{selectedPersonForBill}'s Bill</h3>
+                                            <p className={`text-2xl font-black ${billData.net >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>₹{Math.abs(billData.net).toFixed(2)}</p>
+                                        </div>
+                                        <div className="p-6 space-y-6">
+                                            <section>
+                                                <h4 className="text-rose-600 font-bold text-xs uppercase mb-2">To be paid to</h4>
+                                                <table className="w-full text-sm">
+                                                    <tbody className="divide-y">
+                                                        {(selectedCounterParty ? billData.directPayable : billData.paid).map((i, idx) => <tr key={idx}><td className="py-2">{i.particulars}</td><td className="font-bold">{i.party}</td><td className="text-right text-rose-600 font-bold">₹{i.amount.toFixed(2)}</td></tr>)}
+                                                    </tbody>
+                                                    <tfoot className="border-t font-black"><tr className="bg-slate-50"><td>TOTAL PAYABLE</td><td></td><td className="text-right text-rose-700">₹{(selectedCounterParty ? billData.directTotalPaid : billData.totalPaid).toFixed(2)}</td></tr></tfoot>
+                                                </table>
+                                            </section>
+                                            <section>
+                                                <h4 className="text-emerald-600 font-bold text-xs uppercase mb-2">To be received from</h4>
+                                                <table className="w-full text-sm">
+                                                    <tbody className="divide-y">
+                                                        {(selectedCounterParty ? billData.directReceivable : billData.received).map((i, idx) => <tr key={idx}><td className="py-2">{i.particulars}</td><td className="font-bold">{i.party}</td><td className="text-right text-emerald-600 font-bold">₹{i.amount.toFixed(2)}</td></tr>)}
+                                                    </tbody>
+                                                    <tfoot className="border-t font-black"><tr className="bg-slate-50"><td>TOTAL RECEIVABLE</td><td></td><td className="text-right text-emerald-700">₹{(selectedCounterParty ? billData.directTotalReceived : billData.totalReceived).toFixed(2)}</td></tr></tfoot>
+                                                </table>
+                                            </section>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {activeTab === 'activity' && (
+                            <div className="space-y-3 animate-in">
+                                {[...expenses, ...refunds].sort((a,b) => new Date(b.date) - new Date(a.date)).map(item => (
+                                    <div key={item.id} className="bg-white p-4 rounded-xl border flex justify-between items-center group shadow-sm">
+                                        <div className="flex-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className={`text-[8px] font-black text-white px-2 py-0.5 rounded ${item.id.startsWith('exp') ? 'bg-indigo-500' : 'bg-emerald-500'}`}>{item.id.startsWith('exp') ? 'EXP' : 'REF'}</span>
+                                                <span className="font-bold">{item.description}</span>
+                                            </div>
+                                            <div className="text-[10px] text-slate-400 mt-1">{item.date}</div>
+                                        </div>
+                                        <div className="flex items-center gap-4">
+                                            <span className="font-black text-indigo-600">₹{(item.totalAmount || item.amount).toFixed(2)}</span>
+                                            <button onClick={() => deleteTransaction(item.id)} className="text-red-300 hover:text-red-500 transition-colors"><Icon name="trash-2" size={16}/></button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        {activeTab === 'refunds' && (
+                            <div className="animate-in bg-emerald-50 p-6 rounded-2xl border border-emerald-100 space-y-4">
+                                <h2 className="text-lg font-bold text-emerald-700">Record Refund</h2>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <input type="text" placeholder="Reason" className="px-4 py-2 border rounded-lg" value={refundForm.description} onChange={e => setRefundForm({...refundForm, description: e.target.value})} />
+                                    <input type="number" placeholder="Amount" className="px-4 py-2 border rounded-lg" value={refundForm.amount} onChange={e => setRefundForm({...refundForm, amount: e.target.value})} />
+                                    <select className="px-4 py-2 border rounded-lg bg-white" value={refundForm.receiver} onChange={e => setRefundForm({...refundForm, receiver: e.target.value})}>
+                                        <option value="">Recv by Whom?</option>
+                                        {persons.map(p => <option key={p} value={p}>{p}</option>)}
+                                    </select>
+                                    <div className="bg-white p-2 border rounded-lg">
+                                        <span className="text-[10px] font-black text-emerald-600 block mb-2 uppercase">Belongs to:</span>
+                                        <div className="flex flex-wrap gap-1">
+                                            {persons.map(p => (
+                                                <button key={p} onClick={() => setRefundForm(f => ({...f, sources: f.sources.includes(p) ? f.sources.filter(s=>s!==p) : [...f.sources, p]}))} className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${refundForm.sources.includes(p) ? 'bg-emerald-200 border-emerald-500 text-emerald-800' : 'bg-slate-50 text-slate-400'}`}>{p}</button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </div>
+                                <button onClick={addRefund} className="w-full py-3 bg-emerald-600 text-white font-bold rounded-xl shadow-lg">Add Refund</button>
+                            </div>
+                        )}
+                    </main>
+
+                    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-slate-900/90 text-white px-6 py-3 rounded-full flex items-center gap-6 shadow-2xl pointer-events-none">
+                        <div className="flex items-center gap-2"><Icon name="receipt" size={14} className="text-indigo-400"/><span className="font-bold text-sm">₹{expenses.reduce((s,e)=>s+e.totalAmount,0).toFixed(0)}</span></div>
+                        <div className="w-px h-4 bg-slate-700" />
+                        <div className="flex items-center gap-2"><Icon name="coins" size={14} className="text-emerald-400"/><span className="font-bold text-sm">₹{refunds.reduce((s,r)=>s+r.amount,0).toFixed(0)}</span></div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
